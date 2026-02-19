@@ -1,0 +1,15 @@
+[Unit]
+Description=InstaVorBot Telegram Bot
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/instavorbot
+Environment="PATH=/root/instavorbot/venv/bin"
+ExecStart=/root/instavorbot/venv/bin/python main.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
