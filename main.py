@@ -1,14 +1,17 @@
 import asyncio
 import logging
+import os
+from pathlib import Path
+from urllib.parse import quote
+
+import funnel_db
+import funnel_service
 from aiogram import Bot, Dispatcher, types
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.types import Message, CallbackQuery
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from dotenv import load_dotenv
-from urllib.parse import quote
-import os
-from pathlib import Path
-from typing import Dict
+from funnel_messages import FIRST_FUNNEL_POST_DELAY_SEC, get_funnel_only_user_id
 
 # Импортируем тексты сообщений из отдельного файла
 from messages import (
@@ -27,8 +30,15 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO)
 
 # Инициализация бота
-bot = Bot(token=os.getenv("BOT_TOKEN"))
+_bot_token = os.getenv("BOT_TOKEN")
+if not _bot_token:
+    raise SystemExit("Укажите BOT_TOKEN в .env")
+bot = Bot(token=_bot_token)
 dp = Dispatcher()
+
+_only_funnel_uid = get_funnel_only_user_id()
+if _only_funnel_uid is not None:
+    logging.info("Воронка в тест-режиме: только user_id=%s", _only_funnel_uid)
 
 
 # Функция для получения фото из папки
@@ -106,6 +116,33 @@ async def command_start_handler(message: Message) -> None:
             parse_mode="HTML"
         )
 
+    # Прогрев: только выбранный user_id, если задан FUNNEL_ONLY_USER_ID в .env
+    uid = message.from_user.id
+    if _only_funnel_uid is None or uid == _only_funnel_uid:
+        await funnel_db.ensure_funnel_row(uid, float(FIRST_FUNNEL_POST_DELAY_SEC))
+
+
+@dp.message(Command("stopfunnel"))
+async def stop_funnel_handler(message: Message) -> None:
+    await funnel_db.set_paused(message.from_user.id, True)
+    await funnel_db.log_event(message.from_user.id, "stopfunnel")
+    await message.answer(
+        "Ок, догревающие сообщения остановлены.\n"
+        "Меню бота как раньше — Roadmap, менторство и сайт на месте."
+    )
+
+
+@dp.callback_query(lambda c: c.data == "funnel:lead")
+async def funnel_lead_callback(callback: CallbackQuery) -> None:
+    text = await funnel_service.handle_lead_magnet_callback(bot, callback.from_user.id)
+    await funnel_service.send_html_with_optional_funnel_image(
+        bot,
+        callback.from_user.id,
+        text,
+        funnel_service.LEAD_MAGNET_FOLLOWUP_MEDIA_ID,
+    )
+    await callback.answer()
+
 
 @dp.callback_query(lambda c: c.data and c.data.startswith("roadmap_from_"))
 async def roadmap_callback_handler(callback: CallbackQuery) -> None:
@@ -164,6 +201,11 @@ async def roadmap_callback_handler(callback: CallbackQuery) -> None:
                     reply_markup=get_roadmap_keyboard("roadmap"),
                     parse_mode="HTML"
                 )
+
+    row = await funnel_db.get_user(callback.from_user.id)
+    if row is not None and row["track"] != "roadmap":
+        await funnel_db.set_track_roadmap(callback.from_user.id, row["step_index"])
+        await funnel_db.log_event(callback.from_user.id, "track_roadmap")
 
     await callback.answer()
 
@@ -274,10 +316,10 @@ async def main() -> None:
     """
     Главная функция для запуска бота
     """
-    # Удаляем вебхуки, если были установлены
-    await bot.delete_webhook(drop_pending_updates=True)
+    await funnel_db.init_db()
+    asyncio.create_task(funnel_service.funnel_scheduler_loop(bot))
 
-    # Запускаем поллинг
+    await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
 
 
